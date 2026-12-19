@@ -230,7 +230,7 @@
                     <div class="value">{{ summary.total_count }}</div>
                 </div>
                 <div class="summary-box">
-                    <div class="label">Total Income</div>
+                    <div class="label">Total Income (incl. transfers)</div>
                     <div class="value">${{ "%.2f"|format(summary.total_income) }}</div>
                 </div>
                 <div class="summary-box">
@@ -244,6 +244,7 @@
             </div>
 
             <p style="margin-top: 16px;">{{ narrative }}</p>
+            <p class="muted">Transfers are reported in the income column by category, separately from Revenue. This total is not taxable income; verify transaction direction and business purpose before tax reporting.</p>
             <div id="ajax-message" class="ajax-message"></div>
         </div>
 
@@ -317,6 +318,7 @@
                                     <form action="{{ url_for('update_transaction', transaction_id=row['id']) }}"
                                           method="post"
                                           class="edit-form ajax-update-form"
+                                          id="edit-{{ row['id'] }}"
                                           data-row-id="{{ row['id'] }}">
                                         <input
                                             type="text"
@@ -324,17 +326,19 @@
                                             value="{{ row['raw_description'] }}"
                                             required
                                         >
+                                    </form>
                                 </td>
                                 <td class="amount-cell">
                                         <input
                                             type="text"
                                             name="amount"
+                                            form="edit-{{ row['id'] }}"
                                             value="{{ row['amount'] }}"
                                             required
                                         >
                                 </td>
                                 <td class="category-cell">
-                                        <select name="category" required>
+                                        <select name="category" form="edit-{{ row['id'] }}" required>
                                             {% for category in categories %}
                                                 <option value="{{ category }}" {% if category == row["category"] %}selected{% endif %}>
                                                     {{ category }}
@@ -349,8 +353,7 @@
                                 <td class="confidence-cell">{{ row["confidence"] }}</td>
                                 <td class="source-file-cell">{{ row["source_file"] }}</td>
                                 <td class="action-cell">
-                                        <button type="submit" class="small-button save-btn">Save</button>
-                                    </form>
+                                        <button type="submit" form="edit-{{ row['id'] }}" class="small-button save-btn">Save</button>
                                 </td>
                             {% else %}
                                 <td class="description-cell">{{ row["raw_description"] }}</td>
@@ -383,199 +386,36 @@
 
     <script>
         function showAjaxMessage(message, isError = false) {
-            const messageBox = document.getElementById("ajax-message");
-            if (!messageBox) return;
-
-            messageBox.textContent = message;
-            if (isError) {
-                messageBox.classList.add("ajax-error");
-            } else {
-                messageBox.classList.remove("ajax-error");
-            }
-
-            window.clearTimeout(showAjaxMessage._timer);
-            showAjaxMessage._timer = window.setTimeout(() => {
-                messageBox.textContent = "";
-                messageBox.classList.remove("ajax-error");
-            }, 2500);
+            const box = document.getElementById("ajax-message");
+            if (!box) return;
+            box.textContent = message;
+            box.classList.toggle("ajax-error", isError);
         }
 
-        function buildEditableRow(row, transactionId, categories) {
-            const currentDescription = row.querySelector(".description-cell").textContent.trim();
-            const currentAmountText = row.querySelector(".amount-cell").textContent.replace("$", "").trim();
-            const currentCategory = row.querySelector(".category-cell").textContent.trim();
-            const parseMethod = row.querySelector(".method-cell").textContent.trim();
-            const confidence = row.querySelector(".confidence-cell").textContent.trim();
-            const sourceFile = row.querySelector(".source-file-cell").textContent.trim();
-
-            const categoryOptions = categories.map(category => {
-                const selected = category === currentCategory ? "selected" : "";
-                return `<option value="${category}" ${selected}>${category}</option>`;
-            }).join("");
-
-            row.querySelector(".description-cell").innerHTML = `
-                <form action="/update_transaction/${transactionId}"
-                      method="post"
-                      class="edit-form ajax-update-form"
-                      data-row-id="${transactionId}">
-                    <input type="text" name="description" value="${currentDescription}" required>
-            `;
-
-            row.querySelector(".amount-cell").innerHTML = `
-                    <input type="text" name="amount" value="${currentAmountText}" required>
-            `;
-
-            row.querySelector(".category-cell").innerHTML = `
-                    <select name="category" required>
-                        ${categoryOptions}
-                    </select>
-            `;
-
-            row.querySelector(".status-cell").innerHTML = `<span class="needs-review">Needs Review</span>`;
-            row.querySelector(".method-cell").textContent = parseMethod;
-            row.querySelector(".confidence-cell").textContent = confidence;
-            row.querySelector(".source-file-cell").textContent = sourceFile;
-
-            row.querySelector(".action-cell").innerHTML = `
-                    <button type="submit" class="small-button save-btn">Save</button>
-                </form>
-            `;
-
-            attachAjaxUpdateHandlers();
-        }
-
-        function buildReviewedRow(row, transactionId, description, amount, category) {
-            row.querySelector(".description-cell").textContent = description;
-            row.querySelector(".amount-cell").textContent = `$${amount.toFixed(2)}`;
-            row.querySelector(".category-cell").innerHTML = `<span class="category-pill">${category}</span>`;
-            row.querySelector(".status-cell").innerHTML = `<span class="reviewed">Reviewed</span>`;
-
-            row.querySelector(".action-cell").innerHTML = `
-                <form action="/mark_for_review/${transactionId}"
-                      method="post"
-                      class="inline ajax-mark-review-form"
-                      data-row-id="${transactionId}">
-                    <button type="submit" class="small-button">Mark Review</button>
-                </form>
-            `;
-
-            attachAjaxMarkReviewHandlers();
-        }
-
-        function attachAjaxUpdateHandlers() {
-            const forms = document.querySelectorAll(".ajax-update-form");
-
-            forms.forEach((form) => {
-                if (form.dataset.bound === "true") return;
-                form.dataset.bound = "true";
-
-                form.addEventListener("submit", async function (e) {
-                    e.preventDefault();
-
-                    const saveButton = form.querySelector(".save-btn");
-                    const row = form.closest("tr");
-                    const formData = new FormData(form);
-                    const transactionId = row.dataset.transactionId;
-
-                    if (saveButton) {
-                        saveButton.disabled = true;
-                        saveButton.textContent = "Saving...";
-                    }
-
-                    try {
-                        const response = await fetch(form.action, {
-                            method: "POST",
-                            body: formData,
-                            headers: {
-                                "X-Requested-With": "XMLHttpRequest"
-                            }
-                        });
-
-                        const data = await response.json();
-
-                        if (!response.ok || !data.success) {
-                            showAjaxMessage(data.message || "Save failed.", true);
-                            if (saveButton) {
-                                saveButton.disabled = false;
-                                saveButton.textContent = "Save";
-                            }
-                            return;
-                        }
-
-                        const description = String(formData.get("description") || "").trim();
-                        const amount = parseFloat(String(formData.get("amount") || "0"));
-                        const category = String(formData.get("category") || "").trim();
-
-                        buildReviewedRow(row, transactionId, description, amount, category);
-                        showAjaxMessage("Transaction updated successfully.");
-
-                    } catch (error) {
-                        showAjaxMessage("Something went wrong while saving.", true);
-                        if (saveButton) {
-                            saveButton.disabled = false;
-                            saveButton.textContent = "Save";
-                        }
-                    }
-                });
+        document.querySelectorAll(".ajax-update-form, .ajax-mark-review-form").forEach(form => {
+            form.addEventListener("submit", async event => {
+                event.preventDefault();
+                const row = form.closest("tr");
+                const button = row.querySelector("button[type='submit']");
+                const originalLabel = button.textContent;
+                button.disabled = true;
+                button.textContent = "Saving…";
+                try {
+                    const response = await fetch(form.action, {
+                        method: "POST", body: new FormData(form),
+                        headers: { "X-Requested-With": "XMLHttpRequest" }
+                    });
+                    const data = await response.json();
+                    if (!response.ok || !data.success) throw new Error(data.message || "Update failed.");
+                    // Render authoritative server totals, not stale input values.
+                    window.location.hash = row.id;
+                    window.location.reload();
+                } catch (error) {
+                    showAjaxMessage(error.message || "Something went wrong while saving.", true);
+                    button.disabled = false;
+                    button.textContent = originalLabel;
+                }
             });
-        }
-
-        function attachAjaxMarkReviewHandlers() {
-            const forms = document.querySelectorAll(".ajax-mark-review-form");
-            const categories = {{ categories|tojson }};
-
-            forms.forEach((form) => {
-                if (form.dataset.bound === "true") return;
-                form.dataset.bound = "true";
-
-                form.addEventListener("submit", async function (e) {
-                    e.preventDefault();
-
-                    const row = form.closest("tr");
-                    const transactionId = row.dataset.transactionId;
-                    const button = form.querySelector("button");
-
-                    if (button) {
-                        button.disabled = true;
-                        button.textContent = "Updating...";
-                    }
-
-                    try {
-                        const response = await fetch(form.action, {
-                            method: "POST",
-                            headers: {
-                                "X-Requested-With": "XMLHttpRequest"
-                            }
-                        });
-
-                        const data = await response.json();
-
-                        if (!response.ok || !data.success) {
-                            showAjaxMessage(data.message || "Could not mark for review.", true);
-                            if (button) {
-                                button.disabled = false;
-                                button.textContent = "Mark Review";
-                            }
-                            return;
-                        }
-
-                        buildEditableRow(row, transactionId, categories);
-                        showAjaxMessage("Transaction marked for review.");
-
-                    } catch (error) {
-                        showAjaxMessage("Something went wrong while updating.", true);
-                        if (button) {
-                            button.disabled = false;
-                            button.textContent = "Mark Review";
-                        }
-                    }
-                });
-            });
-        }
-
-        document.addEventListener("DOMContentLoaded", function () {
-            attachAjaxUpdateHandlers();
-            attachAjaxMarkReviewHandlers();
         });
     </script>
 </body>

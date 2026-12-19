@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import math
 import re
 import sqlite3
 from datetime import datetime
@@ -46,7 +47,44 @@ app.secret_key = "replace-this-with-a-better-secret-key"
 ocr_reader = easyocr.Reader(["en"], gpu=False) if EASYOCR_AVAILABLE else None
 
 
+# Specific expense merchants must win over broad words such as "fee", "bar", and "transfer".
+NEW_EXPENSE_RULES = {
+    "Bank Fees": [
+        "bank fee", "bank fees", "overdraft fee", "overdraft charge", "nsf fee", "non sufficient funds",
+        "insufficient funds fee", "returned item fee", "returned check fee", "returned payment fee",
+        "monthly service fee", "monthly maintenance fee", "monthly fee", "account maintenance fee", "account fee",
+        "service charge", "bank service charge", "atm fee", "atm surcharge", "wire fee", "wire transfer fee",
+        "transfer fee", "foreign transaction fee", "international transaction fee", "check printing fee",
+        "stop payment fee", "late payment fee", "card fee", "bank charge",
+    ],
+    "Work Materials": [
+        "home depot", "homedepot", "thehomedepot", "the home depot", "lowes", "lowe s", "menards", "ace hardware",
+        "true value", "do it best", "harbor freight", "tractor supply", "hardware store", "hardware",
+        "building supply", "building supplies", "lumber yard", "lumberyard", "lumber", "fastenal",
+        "grainger", "ferguson plumbing", "84 lumber", "sherwin williams",
+    ],
+    "Recycle Fee": [
+        "recycle fee", "recycling fee", "recycle charge", "recycling charge", "recycling center",
+        "recycling centre", "recycling", "recycle", "waste disposal", "dump fee", "landfill fee",
+        "tipping fee", "disposal fee", "scrap yard", "scrap metal recycling", "environmental fee",
+    ],
+    "Postage": [
+        "postage", "usps", "usps com", "u s p s", "united states postal service", "postal service", "post office",
+        "ups store", "the ups store", "ups", "fedex", "fed ex", "dhl", "stamps com", "pirate ship",
+        "pitney bowes", "shipping label", "shipping fee", "mailing fee", "courier fee",
+    ],
+    "Vehicle Maintenance": [
+        "oil change", "oil changes", "vehicle maintenance", "auto maintenance", "car maintenance",
+        "auto repair", "automotive repair", "car repair", "vehicle repair", "tire repair", "tires",
+        "tire", "discount tire", "belle tire", "midas", "firestone", "jiffy lube", "valvoline",
+        "quick lane", "autozone", "auto zone", "o reilly auto parts", "oreilly auto parts",
+        "advance auto parts", "napa auto parts", "brake service", "brake repair", "wheel alignment",
+        "tune up", "transmission repair", "battery replacement", "auto parts",
+    ],
+}
+
 CATEGORY_RULES = {
+    **NEW_EXPENSE_RULES,
     "Payroll": ["payroll", "adp", "gusto", "paychex"],
     "Rent": ["rent", "landlord", "property management", "lease"],
     "Utilities": ["dte", "consumers energy", "water", "internet", "comcast", "verizon", "att"],
@@ -145,7 +183,7 @@ DATE_PATTERNS = [
     r"\d{4}-\d{2}-\d{2}",
 ]
 
-AMOUNT_PATTERN = r"[-(]?\$?\d{1,3}(?:,\d{3})*(?:\.\d{2})[)]?"
+AMOUNT_PATTERN = r"(?<![\d.,])[-+(]?\$?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2}[)]?(?![\d.,])"
 
 STATEMENT_NOISE_TERMS = [
     "date description amount",
@@ -378,9 +416,33 @@ def detect_bank(text: str) -> str:
     return "unknown"
 
 
+def keyword_text(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", (text or "").lower()))
+
+
+def has_keyword(description: str, keyword: str) -> bool:
+    return f" {keyword_text(keyword)} " in f" {keyword_text(description)} "
+
+
+def specific_expense_category(description: str) -> Optional[str]:
+    for category, keywords in NEW_EXPENSE_RULES.items():
+        if any(has_keyword(description, keyword) for keyword in keywords):
+            return category
+    return None
+
+
 def categorize_transaction(description: str, amount: float) -> str:
     desc = clean_description(description)
     merchant = normalize_merchant_name(description)
+
+    specific = specific_expense_category(description)
+    if specific:
+        return specific
+
+    if any(has_keyword(description, key) for key in ("transfer to", "transfer from", "online transfer", "ach transfer")):
+        return "Transfer"
+    if any(has_keyword(description, key) for key in ("payment received", "wire received")):
+        return "Revenue"
 
     for merchant_name, category in MERCHANT_CATEGORY_MAP.items():
         if merchant_name in merchant:
@@ -390,6 +452,8 @@ def categorize_transaction(description: str, amount: float) -> str:
         return "Meals"
 
     for category, keywords in CATEGORY_RULES.items():
+        if category in NEW_EXPENSE_RULES:
+            continue  # Already checked with whole-word matching above.
         for keyword in keywords:
             if keyword in desc or keyword in merchant:
                 return category
@@ -399,6 +463,25 @@ def categorize_transaction(description: str, amount: float) -> str:
     if amount < 0:
         return "Uncategorized Expense"
     return "Uncategorized"
+
+
+def reporting_amount(amount: float, category: str, description: str = "") -> float:
+    """The requested Income column groups Revenue and Transfer (not taxable revenue)."""
+    if category in {"Revenue", "Transfer"}:
+        return abs(amount)
+    return amount
+
+
+def reporting_row(row: Any) -> Dict[str, Any]:
+    """Correct existing rows non-destructively; preserve manual categories."""
+    result = dict(row)
+    category = result["category"]
+    if result.get("review_flag") and category in {"Uncategorized", "Uncategorized Expense", "Auto Expense"}:
+        specific = specific_expense_category(result["raw_description"])
+        if specific:
+            result["category"] = category = specific
+    result["amount"] = reporting_amount(result["amount"], category, result["raw_description"])
+    return result
 
 
 def compute_confidence(
@@ -467,7 +550,7 @@ def save_transactions(rows: List[Dict[str, Any]], source_file: str) -> int:
             txn_date = row["txn_date"]
             raw_description = row["raw_description"]
             clean_desc = clean_description(raw_description)
-            amount = row["amount"]
+            amount = reporting_amount(row["amount"], row["category"], raw_description)
 
             existing = conn.execute(
                 """
@@ -475,10 +558,10 @@ def save_transactions(rows: List[Dict[str, Any]], source_file: str) -> int:
                 FROM transactions
                 WHERE txn_date = ?
                   AND clean_description = ?
-                  AND amount = ?
+                  AND (amount = ? OR (category = ? AND category IN ('Revenue', 'Transfer') AND ABS(amount) = ABS(?)))
                   AND source_file = ?
                 """,
-                (txn_date, clean_desc, amount, source_file),
+                (txn_date, clean_desc, amount, row["category"], amount, source_file),
             ).fetchone()
 
             if existing:
@@ -519,15 +602,16 @@ def save_transactions(rows: List[Dict[str, Any]], source_file: str) -> int:
     return inserted_count
 
 
-def load_all_transactions() -> List[sqlite3.Row]:
+def load_all_transactions() -> List[Dict[str, Any]]:
     with get_db() as conn:
-        return conn.execute(
+        rows = conn.execute(
             """
             SELECT *
             FROM transactions
             ORDER BY review_flag DESC, txn_date DESC, id DESC
             """
         ).fetchall()
+    return [reporting_row(row) for row in rows]
 
 
 def update_transaction_record(
@@ -535,46 +619,23 @@ def update_transaction_record(
     new_category: str,
     new_description: str,
     new_amount: Optional[float] = None,
-) -> None:
+) -> Optional[float]:
     with get_db() as conn:
-        if new_amount is None:
-            conn.execute(
-                """
-                UPDATE transactions
-                SET raw_description = ?,
-                    clean_description = ?,
-                    category = ?,
-                    review_flag = 0
-                WHERE id = ?
-                """,
-                (
-                    new_description,
-                    clean_description(new_description),
-                    new_category,
-                    transaction_id,
-                ),
-            )
-        else:
-            conn.execute(
-                """
-                UPDATE transactions
-                SET raw_description = ?,
-                    clean_description = ?,
-                    amount = ?,
-                    category = ?,
-                    review_flag = 0
-                WHERE id = ?
-                """,
-                (
-                    new_description,
-                    clean_description(new_description),
-                    new_amount,
-                    new_category,
-                    transaction_id,
-                ),
-            )
-
+        existing = conn.execute("SELECT amount FROM transactions WHERE id = ?", (transaction_id,)).fetchone()
+        if existing is None:
+            return None
+        amount = reporting_amount(existing["amount"] if new_amount is None else new_amount,
+                                  new_category, new_description)
+        conn.execute(
+            """
+            UPDATE transactions
+            SET raw_description = ?, clean_description = ?, amount = ?, category = ?, review_flag = 0
+            WHERE id = ?
+            """,
+            (new_description, clean_description(new_description), amount, new_category, transaction_id),
+        )
         conn.commit()
+    return amount
 
 
 def mark_transaction_for_review(transaction_id: int) -> None:
@@ -600,7 +661,7 @@ def summarize_transactions(rows: List[sqlite3.Row]) -> Dict[str, Any]:
             "by_category": [],
         }
 
-    df = pd.DataFrame([dict(r) for r in rows])
+    df = pd.DataFrame([reporting_row(r) for r in rows])
 
     total_income = float(df.loc[df["amount"] > 0, "amount"].sum())
     total_expense = float(abs(df.loc[df["amount"] < 0, "amount"].sum()))
@@ -640,7 +701,7 @@ def generate_narrative(rows: List[sqlite3.Row]) -> str:
     if not rows:
         return "No transactions have been uploaded yet."
 
-    df = pd.DataFrame([dict(r) for r in rows])
+    df = pd.DataFrame([reporting_row(r) for r in rows])
 
     income = float(df.loc[df["amount"] > 0, "amount"].sum())
     expenses = float(abs(df.loc[df["amount"] < 0, "amount"].sum()))
@@ -648,7 +709,7 @@ def generate_narrative(rows: List[sqlite3.Row]) -> str:
 
     expense_df = df[df["amount"] < 0].copy()
     if expense_df.empty:
-        top_text = "No major expense categories were identified."
+        top_text = None
     else:
         top_categories = (
             expense_df.groupby("category")["amount"]
@@ -659,10 +720,12 @@ def generate_narrative(rows: List[sqlite3.Row]) -> str:
         )
         top_text = ", ".join([f"{cat} (${amt:,.2f})" for cat, amt in top_categories.items()])
 
+    transfers = float(df.loc[(df["category"] == "Transfer") & (df["amount"] > 0), "amount"].sum())
+    spending = f"The largest spending categories were {top_text}. " if top_text else "No major expense categories were identified. "
     return (
-        f"This dataset shows total income of ${income:,.2f} and total expenses of ${expenses:,.2f}. "
-        f"The largest spending categories were {top_text}. "
-        f"There are {review_count} transaction(s) flagged for manual review."
+        f"This dataset shows total income of ${income:,.2f} (including ${transfers:,.2f} in transfers) "
+        f"and total expenses of ${expenses:,.2f}. "
+        + spending + f"There are {review_count} transaction(s) flagged for manual review."
     )
 
 
@@ -693,6 +756,7 @@ def extract_csv_transactions(file_path: Path) -> List[Dict[str, Any]]:
             amount = 0.0
 
         category = categorize_transaction(raw_description, amount)
+        amount = reporting_amount(amount, category, raw_description)
         confidence = compute_confidence(raw_description, amount, txn_date, category, "csv")
         review_flag = needs_review(txn_date, raw_description, amount, category, confidence)
 
@@ -766,20 +830,18 @@ def looks_like_transaction_line(line: str) -> bool:
 
 
 def normalize_outgoing_incoming_sign(description: str, amount: float) -> float:
-    desc = clean_description(description)
-
-    outgoing_words = [
-        "pos", "purchase", "debit", "withdrawal", "payment", "atm", "fee",
-        "check", "card purchase", "recurring"
-    ]
-    incoming_words = [
-        "deposit", "payroll", "credit", "refund", "interest", "payment received"
-    ]
-
-    if any(word in desc for word in outgoing_words) and amount > 0:
-        return -amount
-    if any(word in desc for word in incoming_words) and amount < 0:
+    # Avoid treating "payment received" or "ATM deposit" as an expense merely
+    # because it contains payment or ATM. Prefer explicit transaction directions.
+    incoming = ("payment received", "deposit", "transfer from", "transfer in", "incoming transfer",
+                "ach credit", "wire received", "credit received", "refund", "payroll", "interest paid")
+    outgoing = ("transfer to", "transfer out", "outgoing transfer", "ach debit", "card purchase",
+                "debit card", "purchase", "withdrawal", "payment", "fee", "check", "recurring", "pos", "atm")
+    if specific_expense_category(description) and not any(has_keyword(description, key) for key in ("refund", "reversal", "credit received")):
+        return -abs(amount)
+    if any(has_keyword(description, key) for key in incoming):
         return abs(amount)
+    if any(has_keyword(description, key) for key in outgoing):
+        return -abs(amount)
     return amount
 
 
@@ -823,6 +885,7 @@ def parse_bank_transaction_line(line: str, source_file: str) -> Optional[Dict[st
 
     parsed_amount = normalize_outgoing_incoming_sign(description, parsed_amount)
     category = categorize_transaction(description, parsed_amount)
+    parsed_amount = reporting_amount(parsed_amount, category, description)
     confidence = compute_confidence(description, parsed_amount, parsed_date, category, "pdf-bank")
     review_flag = needs_review(parsed_date, description, parsed_amount, category, confidence)
 
@@ -889,6 +952,7 @@ def parse_transaction_lines(lines: List[str], method: str) -> List[Dict[str, Any
             if description and not is_probable_header_or_noise(description):
                 parsed_amount = 0.0 if parsed_amount is None else normalize_outgoing_incoming_sign(description, parsed_amount)
                 category = categorize_transaction(description, parsed_amount)
+                parsed_amount = reporting_amount(parsed_amount, category, description)
                 confidence = compute_confidence(description, parsed_amount, parsed_date, category, method)
                 review_flag = needs_review(parsed_date, description, parsed_amount, category, confidence)
 
@@ -929,6 +993,7 @@ def parse_transaction_lines(lines: List[str], method: str) -> List[Dict[str, Any
             if description and not is_probable_header_or_noise(description):
                 parsed_amount = 0.0 if parsed_amount is None else normalize_outgoing_incoming_sign(description, parsed_amount)
                 category = categorize_transaction(description, parsed_amount)
+                parsed_amount = reporting_amount(parsed_amount, category, description)
                 confidence = compute_confidence(description, parsed_amount, parsed_date, category, method)
                 review_flag = needs_review(parsed_date, description, parsed_amount, category, confidence)
 
@@ -1010,6 +1075,7 @@ def extract_pdf_transactions_from_tables(file_path: Path) -> List[Dict[str, Any]
 
                     parsed_amount = 0.0 if parsed_amount is None else normalize_outgoing_incoming_sign(description, parsed_amount)
                     category = categorize_transaction(description, parsed_amount)
+                    parsed_amount = reporting_amount(parsed_amount, category, description)
                     confidence = compute_confidence(description, parsed_amount, parsed_date, category, "pdf-table")
                     review_flag = needs_review(parsed_date, description, parsed_amount, category, confidence)
 
@@ -1129,7 +1195,8 @@ def export_transactions_csv(rows: List[sqlite3.Row]) -> Path:
             ]
         )
 
-        for row in rows:
+        for raw_row in rows:
+            row = reporting_row(raw_row)
             writer.writerow(
                 [
                     row["txn_date"],
@@ -1225,8 +1292,8 @@ def update_transaction(transaction_id: int):
     new_description = request.form.get("description", "").strip()
     amount_text = request.form.get("amount", "").strip()
 
-    if not new_category:
-        return jsonify({"success": False, "message": "Please choose a category."}), 400
+    if new_category not in ALL_CATEGORIES:
+        return jsonify({"success": False, "message": "Please choose a valid category."}), 400
 
     if not new_description:
         return jsonify({"success": False, "message": "Description cannot be empty."}), 400
@@ -1235,15 +1302,20 @@ def update_transaction(transaction_id: int):
     if amount_text:
         try:
             new_amount = float(amount_text)
+            if not math.isfinite(new_amount):
+                raise ValueError("Non-finite amount")
         except ValueError:
             return jsonify({"success": False, "message": "Amount must be a valid number."}), 400
 
-    update_transaction_record(
+    new_amount = update_transaction_record(
         transaction_id=transaction_id,
         new_category=new_category,
         new_description=new_description,
         new_amount=new_amount,
     )
+
+    if new_amount is None:
+        return jsonify({"success": False, "message": "Transaction not found."}), 404
 
     return jsonify(
         {
@@ -1296,6 +1368,7 @@ def reset_data():
     return redirect(url_for("index"))
 
 
+init_db()
+
 if __name__ == "__main__":
-    init_db()
-    app.run(debug=True)
+    app.run(debug=False)
